@@ -1,6 +1,10 @@
 <?php
 declare(strict_types=1);
-session_start();
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+    session_set_cookie_params(['httponly'=>true, 'secure'=>$https, 'samesite'=>'Strict']);
+    session_start();
+}
 
 $configFile = __DIR__ . '/config.php';
 if (!is_file($configFile)) {
@@ -120,6 +124,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $parent = dirname($dest);
                 if (!str_starts_with($dest, $siteRoot . DIRECTORY_SEPARATOR) && $dest !== $siteRoot) throw new RuntimeException('Недопустимый путь: ' . $path);
                 if (!is_dir($parent) && !mkdir($parent, 0755, true) && !is_dir($parent)) throw new RuntimeException('Не удалось создать каталог: ' . $path);
+                $realParent = realpath($parent);
+                if ($realParent === false || !str_starts_with($realParent . DIRECTORY_SEPARATOR, $siteRoot . DIRECTORY_SEPARATOR)) {
+                    throw new RuntimeException('Путь через символическую ссылку за пределы сайта запрещён: ' . $path);
+                }
+                if (is_link($dest)) throw new RuntimeException('Замена символических ссылок запрещена: ' . $path);
                 if (is_file($dest)) {
                     $backup = $backupRoot . '/' . $path;
                     if (!is_dir(dirname($backup))) mkdir(dirname($backup), 0700, true);

@@ -114,7 +114,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $all = $_SESSION['changes'] ?? [];
             if ($base === '' || $target === '' || !$all) throw new RuntimeException('Сначала выполните проверку GitHub и убедитесь, что есть изменения.');
             $selected = array_values(array_intersect(array_map('strval', $_POST['paths'] ?? []), array_column($all, 'path')));
-            if (!$selected) throw new RuntimeException('Не выбраны файлы.');
+            $hasRemoved = count(array_filter($all, fn($f) => $f['status'] === 'removed')) > 0;
+            $removedAcknowledged = !empty($_POST['acknowledge_removed']);
+            if ($hasRemoved && !$removedAcknowledged) throw new RuntimeException('В изменениях есть удалённые в GitHub файлы. Подтвердите, что их нужно оставить на сайте.');
+            $deployableBefore = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
+            if (!$selected && $deployableBefore) throw new RuntimeException('Не выбраны файлы.');
             if (count($selected) > (int)($config['max_files_per_deploy'] ?? 100)) throw new RuntimeException('Слишком много файлов за одну публикацию.');
             $backupRoot = $storage . '/backups/' . date('Ymd-His');
             $done = [];
@@ -145,11 +149,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 if (file_put_contents($tmp, $raw, LOCK_EX) === false || !rename($tmp, $dest)) { @unlink($tmp); throw new RuntimeException('Не удалось записать файл: ' . $path); }
                 $done[] = $path; logLine($storage, 'DEPLOY ' . $path . ' commit=' . $target);
             }
-            $deployable = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
+            $deployable = $deployableBefore;
             $pending = (($state['pending_commit'] ?? '') === $target) ? (array)($state['pending_paths'] ?? []) : [];
             $pending = array_values(array_unique(array_merge($pending, $done)));
             $required = array_column($deployable, 'path');
-            $complete = count(array_diff($required, $pending)) === 0;
+            $complete = count(array_diff($required, $pending)) === 0 && (!$hasRemoved || $removedAcknowledged);
             if ($complete) {
                 stateWrite($storage, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
                 $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Все публикуемые изменения обработаны. Удалённые файлы не тронуты.';

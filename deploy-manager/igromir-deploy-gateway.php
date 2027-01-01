@@ -6,7 +6,12 @@ header('X-Content-Type-Options: nosniff');
 function out(int $code,array $v): never { http_response_code($code); echo json_encode($v,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES); exit; }
 $secret='CHANGE_ME_GENERATE_64_HEX_CHARACTERS';
 if($_SERVER['REQUEST_METHOD']!=='POST') out(405,['ok'=>false,'error'=>'Only POST allowed']);
-$auth=(string)($_SERVER['HTTP_AUTHORIZATION']??'');
+$auth=(string)($_SERVER['HTTP_AUTHORIZATION']??$_SERVER['REDIRECT_HTTP_AUTHORIZATION']??'');
+if($auth===''&&function_exists('getallheaders')){
+    foreach(getallheaders() as $name=>$value){
+        if(strcasecmp((string)$name,'Authorization')===0){$auth=(string)$value;break;}
+    }
+}
 if(!preg_match('/^Bearer (.+)$/',$auth,$m)||!preg_match('/^[a-f0-9]{64}$/',$secret)||!hash_equals($secret,$m[1])) out(403,['ok'=>false,'error'=>'Access denied']);
 $p=base64_decode((string)($_SERVER['HTTP_X_IGROMIR_PATH']??''),true);
 if($p===false||$p===''||strlen($p)>500||str_contains($p,"\0")||str_starts_with($p,'/')||str_contains($p,'\\')) out(400,['ok'=>false,'error'=>'Invalid path']);

@@ -43,7 +43,7 @@ function api(array $cfg, string $endpoint): array {
     }
     return $data;
 }
-function gatewayDeploy(array $cfg, string $path, string $bytes): void {
+function gatewayDeploy(array $cfg, string $path, string $bytes): array {
     if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');
     $url=trim((string)($cfg['gateway_url']??'')); $secret=(string)($cfg['gateway_secret']??'');
     if (!str_starts_with($url,'https://') || preg_match('/^[a-f0-9]{64}$/', $secret) !== 1) throw new RuntimeException('Не настроен HTTPS-шлюз публикации.');
@@ -56,6 +56,7 @@ function gatewayDeploy(array $cfg, string $path, string $bytes): void {
     if($body===false) throw new RuntimeException('Ошибка связи со шлюзом: '.$err);
     $r=json_decode((string)$body,true);
     if($status<200||$status>=300||!is_array($r)||empty($r['ok'])) throw new RuntimeException('Шлюз ('.$status.'): '.(is_array($r)?(string)($r['error']??'ошибка'):'некорректный ответ'));
+    return ['bytes'=>(int)($r['bytes']??strlen($bytes)), 'backup'=>!empty($r['backup'])];
 }
 
 function stateRead(string $storage): array {
@@ -126,7 +127,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 foreach (($cmp['files'] ?? []) as $f) {
                     $path = (string)($f['filename'] ?? '');
                     if (!safeRelative($path)) continue;
-                    $changes[] = ['path'=>$path, 'status'=>(string)($f['status'] ?? 'modified'), 'changes'=>(int)($f['changes'] ?? 0), 'sha'=>(string)($f['sha'] ?? '')];
+                    $changes[] = ['path'=>$path, 'status'=>(string)($f['status'] ?? 'modified'), 'changes'=>(int)($f['changes'] ?? 0), 'additions'=>(int)($f['additions'] ?? 0), 'deletions'=>(int)($f['deletions'] ?? 0), 'sha'=>(string)($f['sha'] ?? '')];
                 }
                 $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
                 $notice = 'Найдено изменений: ' . count($changes) . '. Выберите файлы для публикации.';
@@ -146,7 +147,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $deployableBefore = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
             if (!$selected && $deployableBefore) throw new RuntimeException('Не выбраны файлы.');
             if (count($selected) > (int)($config['max_files_per_deploy'] ?? 100)) throw new RuntimeException('Слишком много файлов за одну публикацию.');
-            $done = [];
+            $done = []; $results = [];
             foreach ($selected as $path) {
                 $item = null; foreach ($all as $f) if ($f['path'] === $path) { $item = $f; break; }
                 if (!$item || $item['status'] === 'removed') continue;
@@ -156,9 +157,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $raw = base64_decode(str_replace(["\r","\n"], '', (string)$file['content']), true);
                 if ($raw === false) throw new RuntimeException('Не удалось декодировать файл: ' . $path);
                 if (strlen($raw) > (int)($config['max_file_bytes'] ?? 10485760)) throw new RuntimeException('Файл превышает установленный лимит: ' . $path);
-                gatewayDeploy($config, $path, $raw);
-                $done[] = $path; logLine($storage, 'DEPLOY ' . $path . ' commit=' . $target);
+                $gatewayResult = gatewayDeploy($config, $path, $raw);
+                $done[] = $path; $results[] = ['path'=>$path, 'bytes'=>$gatewayResult['bytes'], 'backup'=>$gatewayResult['backup']];
+                logLine($storage, 'DEPLOY ' . $path . ' bytes=' . $gatewayResult['bytes'] . ' backup=' . ($gatewayResult['backup'] ? 'yes' : 'no') . ' commit=' . $target);
             }
+            $_SESSION['deploy_results'] = $results;
             $deployable = $deployableBefore;
             $pending = (($state['pending_commit'] ?? '') === $target) ? (array)($state['pending_paths'] ?? []) : [];
             $pending = array_values(array_unique(array_merge($pending, $done)));
@@ -187,10 +190,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
 <?php else: ?>
 <header class="top"><div><h1>Игромир · Deploy</h1><div class="muted">Репозиторий <?=h($config['github_owner'].'/'.$config['github_repo'])?> · <?=h($config['github_branch'] ?? 'main')?></div></div><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn secondary" name="logout" value="1">Выйти</button></form></header>
 <?php if ($notice): ?><div class="notice"><?=h($notice)?></div><?php endif; ?><?php if ($error): ?><div class="error"><?=h($error)?></div><?php endif; ?>
-<section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
-<?php if ($changes): ?><section class="panel"><h2>Изменённые файлы · <?=count($changes)?></h2><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
-<?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted"><?= (int)$f['changes'] ?> строк изменений</div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status)?></span></label><?php endforeach; ?>
+<section class="panel"><h2>Состояние публикации</h2><?php $savedState=stateRead($storage); ?><p class="muted">Последняя полностью опубликованная версия: <?=h(!empty($savedState['deployed_at']) ? date('d.m.Y H:i', strtotime((string)$savedState['deployed_at'])) : (!empty($savedState['initialized_at']) ? 'исходная точка от '.date('d.m.Y H:i', strtotime((string)$savedState['initialized_at'])) : 'ещё не задана'))?></p><?php if (!empty($savedState['deployed_commit'])): ?><p class="muted">Коммит: <code><?=h(substr((string)$savedState['deployed_commit'],0,12))?></code></p><?php endif; ?><?php if (!empty($savedState['pending_paths'])): ?><p class="muted">Ожидают публикации: <?=count((array)$savedState['pending_paths'])?> файлов.</p><?php endif; ?></section><section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
+<?php if ($changes): ?><section class="panel"><h2>Изменения · <?=count($changes)?></h2><p class="muted"><?php $counts=['added'=>0,'modified'=>0,'removed'=>0]; foreach($changes as $cf){$k=$cf['status'];if(isset($counts[$k]))$counts[$k]++;} ?>Новых: <?=$counts['added']?> · Изменённых: <?=$counts['modified']?> · Удалённых: <?=$counts['removed']?></p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
+<?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted">+<?= (int)($f['additions']??0) ?> / −<?= (int)($f['deletions']??0) ?> строк · всего <?= (int)$f['changes'] ?></div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status==='added'?'новый':($status==='removed'?'удалён в GitHub':'изменён'))?></span></label><?php endforeach; ?>
 <?php if (count(array_filter($changes, fn($f) => $f['status'] === 'removed')) > 0): ?><label class="file"><input type="checkbox" name="acknowledge_removed" value="1" required><span>Подтверждаю: удалённые в GitHub файлы останутся на сайте и не будут удалены.</span></label><?php endif; ?>
 <div class="actions"><button class="btn" name="deploy" value="1" onclick="return confirm('Создать резервные копии и опубликовать выбранные файлы?')">Опубликовать выбранные</button></div></form></section><?php endif; ?>
+<?php if (!empty($_SESSION['deploy_results'])): ?><section class="panel"><h2>Результат последней публикации</h2><?php foreach ($_SESSION['deploy_results'] as $r): ?><div class="file"><span style="flex:1"><code><?=h((string)$r['path'])?></code><div class="muted"><?=number_format((int)$r['bytes'],0,',',' ')?> байт · <?=!empty($r['backup'])?'резервная копия создана':'новый файл, копия не требовалась'?></div></span><span class="tag added">готово</span></div><?php endforeach; ?></section><?php endif; ?>
 <section class="panel"><h2>Безопасность</h2><p class="muted">Корень сайта: <?=h($siteRoot !== '' ? $siteRoot : 'не указан')?>. Шлюз: <?= $gatewayReady ? 'настроен' : 'не настроен' ?>. Резервные копии создаются на основном сайте. Удалённые файлы не удаляются.</p><p class="muted">Журнал: storage/deploy.log</p></section>
 <?php endif; ?></main><script>const all=document.getElementById('all');if(all){all.addEventListener('change',()=>document.querySelectorAll('input[name="paths[]"]:not(:disabled)').forEach(x=>x.checked=all.checked));}</script></body></html>

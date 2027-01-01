@@ -108,6 +108,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
         }
         if (isset($_POST['deploy'])) {
+            if ($siteRoot === null) throw new RuntimeException('Сначала настройте site_root и проверьте права записи.');
             $state = stateRead($storage); $base = (string)($state['deployed_commit'] ?? '');
             $target = (string)($_SESSION['head_sha'] ?? '');
             $all = $_SESSION['changes'] ?? [];

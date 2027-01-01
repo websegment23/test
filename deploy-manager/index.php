@@ -41,13 +41,18 @@ function api(array $cfg, string $endpoint): array {
 function stateRead(string $storage): array {
     $p = $storage . '/state.json';
     if (!is_file($p)) return [];
-    $v = json_decode((string)file_get_contents($p), true);
-    return is_array($v) ? $v : [];
+    $raw = file_get_contents($p);
+    if ($raw === false) throw new RuntimeException('Не удалось прочитать состояние менеджера.');
+    $v = json_decode($raw, true);
+    if (!is_array($v) || json_last_error() !== JSON_ERROR_NONE) throw new RuntimeException('Файл состояния повреждён. Не удаляйте его: сначала сделайте резервную копию и проверьте storage/state.json.');
+    return $v;
 }
 function stateWrite(string $storage, array $state): void {
     $tmp = $storage . '/state.tmp';
-    file_put_contents($tmp, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
-    rename($tmp, $storage . '/state.json');
+    $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false || file_put_contents($tmp, $json, LOCK_EX) === false) throw new RuntimeException('Не удалось записать временный файл состояния.');
+    @chmod($tmp, 0600);
+    if (!rename($tmp, $storage . '/state.json')) { @unlink($tmp); throw new RuntimeException('Не удалось сохранить состояние менеджера.'); }
 }
 function safeRelative(string $path): bool {
     if ($path === '' || str_contains($path, "\0") || str_starts_with($path, '/') || str_contains($path, '\\')) return false;
@@ -96,6 +101,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $changes = []; $notice = 'Изменений относительно последней опубликованной версии нет.';
             } else {
                 $cmp = api($config, "/repos/$owner/$repo/compare/" . rawurlencode($base) . '...' . rawurlencode($headSha));
+                if (count($cmp['files'] ?? []) >= 300) throw new RuntimeException('GitHub вернул максимальные 300 файлов сравнения. Для безопасности публикация остановлена: разделите изменения на несколько коммитов и проверьте снова.');
                 $changes = [];
                 foreach (($cmp['files'] ?? []) as $f) {
                     $path = (string)($f['filename'] ?? '');

@@ -148,7 +148,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
                 $file = api($config, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($target));
                 if (($file['type'] ?? '') !== 'file' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул содержимое файла: ' . $path);
-                $raw = base64_decode(str_replace(["\\r","\\n"], '', (string)$file['content']), true);
+                $raw = base64_decode(str_replace(["\r","\n"], '', (string)$file['content']), true);
                 if ($raw === false) throw new RuntimeException('Не удалось декодировать файл: ' . $path);
                 if (strlen($raw) > (int)($config['max_file_bytes'] ?? 10485760)) throw new RuntimeException('Файл превышает установленный лимит: ' . $path);
                 gatewayDeploy($config, $path, $raw);
@@ -185,6 +185,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
 <section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
 <?php if ($changes): ?><section class="panel"><h2>Изменённые файлы · <?=count($changes)?></h2><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
 <?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted"><?= (int)$f['changes'] ?> строк изменений</div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status)?></span></label><?php endforeach; ?>
+<?php if (count(array_filter($changes, fn($f) => $f['status'] === 'removed')) > 0): ?><label class="file"><input type="checkbox" name="acknowledge_removed" value="1" required><span>Подтверждаю: удалённые в GitHub файлы останутся на сайте и не будут удалены.</span></label><?php endif; ?>
 <div class="actions"><button class="btn" name="deploy" value="1" onclick="return confirm('Создать резервные копии и опубликовать выбранные файлы?')">Опубликовать выбранные</button></div></form></section><?php endif; ?>
 <section class="panel"><h2>Безопасность</h2><p class="muted">Корень сайта: <?=h($siteRoot !== '' ? $siteRoot : 'не указан')?>. Шлюз: <?= $gatewayReady ? 'настроен' : 'не настроен' ?>. Резервные копии создаются на основном сайте. Удалённые файлы не удаляются.</p><p class="muted">Журнал: storage/deploy.log</p></section>
 <?php endif; ?></main><script>const all=document.getElementById('all');if(all){all.addEventListener('change',()=>document.querySelectorAll('input[name="paths[]"]:not(:disabled)').forEach(x=>x.checked=all.checked));}</script></body></html>

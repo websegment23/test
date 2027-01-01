@@ -1,0 +1,4 @@
+Options -Indexes
+<FilesMatch "^(config\.php|state\.json|\.htaccess)$">
+  Require all denied
+</FilesMatch>

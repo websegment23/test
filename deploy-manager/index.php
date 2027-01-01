@@ -19,6 +19,11 @@ $gatewaySecret = (string)($config['gateway_secret'] ?? '');
 $gatewayReady = str_starts_with($gatewayUrl, 'https://') && preg_match('/^[a-f0-9]{64}$/', $gatewaySecret) === 1;
 if (!is_dir($storage)) { @mkdir($storage, 0700, true); }
 if (!is_dir($storage) || !is_writable($storage)) { http_response_code(500); exit('Нет прав записи в storage.'); }
+$storageDenyFile = $storage . '/.htaccess';
+if (!is_file($storageDenyFile) && file_put_contents($storageDenyFile, "Require all denied\nOptions -Indexes\n", LOCK_EX) === false) {
+    http_response_code(500);
+    exit('Не удалось закрыть storage от веб-доступа.');
+}
 
 function h(string $s): string { return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 function api(array $cfg, string $endpoint): array {

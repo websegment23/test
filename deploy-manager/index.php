@@ -16,7 +16,7 @@ $storage = rtrim((string)($config['storage_dir'] ?? (__DIR__ . '/storage')), '/'
 $siteRoot = trim((string)($config['site_root'] ?? ''));
 $gatewayUrl = trim((string)($config['gateway_url'] ?? ''));
 $gatewaySecret = (string)($config['gateway_secret'] ?? '');
-$gatewayReady = str_starts_with($gatewayUrl, 'https://') && strlen($gatewaySecret) >= 64;
+$gatewayReady = str_starts_with($gatewayUrl, 'https://') && preg_match('/^[a-f0-9]{64}$/', $gatewaySecret) === 1;
 if (!is_dir($storage)) { @mkdir($storage, 0700, true); }
 if (!is_dir($storage) || !is_writable($storage)) { http_response_code(500); exit('Нет прав записи в storage.'); }
 
@@ -41,7 +41,7 @@ function api(array $cfg, string $endpoint): array {
 function gatewayDeploy(array $cfg, string $path, string $bytes): void {
     if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');
     $url=trim((string)($cfg['gateway_url']??'')); $secret=(string)($cfg['gateway_secret']??'');
-    if (!str_starts_with($url,'https://') || strlen($secret)<64) throw new RuntimeException('Не настроен HTTPS-шлюз публикации.');
+    if (!str_starts_with($url,'https://') || preg_match('/^[a-f0-9]{64}$/', $secret) !== 1) throw new RuntimeException('Не настроен HTTPS-шлюз публикации.');
     $ch=curl_init($url);
     curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$bytes,CURLOPT_RETURNTRANSFER=>true,
       CURLOPT_HTTPHEADER=>['Content-Type: application/octet-stream','Authorization: Bearer '.$secret,

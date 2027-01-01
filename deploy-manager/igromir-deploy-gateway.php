@@ -21,10 +21,10 @@ $dest=$root.DIRECTORY_SEPARATOR.str_replace('/',DIRECTORY_SEPARATOR,$p); $cur=$r
 foreach(array_slice($parts,0,-1) as $part){$cur.=DIRECTORY_SEPARATOR.$part;if(is_link($cur))out(403,['ok'=>false,'error'=>'Symlink directory blocked']);if(!is_dir($cur)&&!mkdir($cur,0755))out(500,['ok'=>false,'error'=>'Cannot create directory']);}
 $parent=realpath(dirname($dest)); if($parent===false||!str_starts_with($parent.DIRECTORY_SEPARATOR,$root.DIRECTORY_SEPARATOR))out(403,['ok'=>false,'error'=>'Path escapes root']);
 if(is_link($dest)||(file_exists($dest)&&!is_file($dest)))out(403,['ok'=>false,'error'=>'Unsafe destination']);
-$store=$root.DIRECTORY_SEPARATOR.'.igromir-deploy-storage';
+$store=dirname($root).DIRECTORY_SEPARATOR.'.igrokrai-private-deploy-storage';
 if(!is_dir($store)&&!mkdir($store,0700))out(500,['ok'=>false,'error'=>'Cannot create backup storage']);
 if(is_link($store)||!is_writable($store))out(500,['ok'=>false,'error'=>'Unsafe backup storage']);
-$deny=$store.DIRECTORY_SEPARATOR.'.htaccess';if(!is_file($deny))file_put_contents($deny,"Require all denied\nOptions -Indexes\n",LOCK_EX);
-$backup=false;if(is_file($dest)){$bd=$store.DIRECTORY_SEPARATOR.date('Ymd-His').DIRECTORY_SEPARATOR.str_replace('/',DIRECTORY_SEPARATOR,$p);if(!is_dir(dirname($bd))&&!mkdir(dirname($bd),0700,true))out(500,['ok'=>false,'error'=>'Cannot create backup folder']);if(!copy($dest,$bd))out(500,['ok'=>false,'error'=>'Backup failed']);$backup=true;}
+$deny=$store.DIRECTORY_SEPARATOR.'.htaccess';if(!is_file($deny)&&file_put_contents($deny,"Require all denied\nOptions -Indexes\n",LOCK_EX)===false)out(500,['ok'=>false,'error'=>'Cannot protect backup storage']);
+$backup=false;if(is_file($dest)){$bd=$store.DIRECTORY_SEPARATOR.date('Ymd-His').'-'.bin2hex(random_bytes(3)).DIRECTORY_SEPARATOR.str_replace('/',DIRECTORY_SEPARATOR,$p);if(!is_dir(dirname($bd))&&!mkdir(dirname($bd),0700,true))out(500,['ok'=>false,'error'=>'Cannot create backup folder']);if(!copy($dest,$bd))out(500,['ok'=>false,'error'=>'Backup failed']);$backup=true;}
 $tmp=$dest.'.igromir-tmp-'.bin2hex(random_bytes(6));if(file_put_contents($tmp,$data,LOCK_EX)===false||!rename($tmp,$dest)){@unlink($tmp);out(500,['ok'=>false,'error'=>'Write failed']);}
 out(200,['ok'=>true,'path'=>$p,'bytes'=>strlen($data),'backup'=>$backup]);

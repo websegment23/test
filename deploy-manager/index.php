@@ -13,10 +13,10 @@ if (!is_file($configFile)) {
 }
 $config = require $configFile;
 $storage = rtrim((string)($config['storage_dir'] ?? (__DIR__ . '/storage')), '/');
-$siteRoot = realpath((string)($config['site_root'] ?? ''));
-if (!$siteRoot || !is_dir($siteRoot) || !is_writable($siteRoot)) {
-    $siteRoot = null;
-}
+$siteRoot = trim((string)($config['site_root'] ?? ''));
+$gatewayUrl = trim((string)($config['gateway_url'] ?? ''));
+$gatewaySecret = (string)($config['gateway_secret'] ?? '');
+$gatewayReady = str_starts_with($gatewayUrl, 'https://') && strlen($gatewaySecret) >= 40;
 if (!is_dir($storage)) { @mkdir($storage, 0700, true); }
 if (!is_dir($storage) || !is_writable($storage)) { http_response_code(500); exit('Нет прав записи в storage.'); }
 
@@ -38,6 +38,21 @@ function api(array $cfg, string $endpoint): array {
     }
     return $data;
 }
+function gatewayDeploy(array $cfg, string $path, string $bytes): void {
+    if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');
+    $url=trim((string)($cfg['gateway_url']??'')); $secret=(string)($cfg['gateway_secret']??'');
+    if (!str_starts_with($url,'https://') || strlen($secret)<40) throw new RuntimeException('Не настроен HTTPS-шлюз публикации.');
+    $ch=curl_init($url);
+    curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>$bytes,CURLOPT_RETURNTRANSFER=>true,
+      CURLOPT_HTTPHEADER=>['Content-Type: application/octet-stream','Authorization: Bearer '.$secret,
+      'X-Igromir-Path: '.base64_encode($path),'X-Igromir-SHA256: '.hash('sha256',$bytes)],
+      CURLOPT_CONNECTTIMEOUT=>15,CURLOPT_TIMEOUT=>60,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2]);
+    $body=curl_exec($ch); $status=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE); $err=curl_error($ch); curl_close($ch);
+    if($body===false) throw new RuntimeException('Ошибка связи со шлюзом: '.$err);
+    $r=json_decode((string)$body,true);
+    if($status<200||$status>=300||!is_array($r)||empty($r['ok'])) throw new RuntimeException('Шлюз ('.$status.'): '.(is_array($r)?(string)($r['error']??'ошибка'):'некорректный ответ'));
+}
+
 function stateRead(string $storage): array {
     $p = $storage . '/state.json';
     if (!is_file($p)) return [];
@@ -114,7 +129,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
         }
         if (isset($_POST['deploy'])) {
-            if ($siteRoot === null) throw new RuntimeException('Сначала настройте site_root и проверьте права записи.');
+            if (!$gatewayReady) throw new RuntimeException('Сначала настройте HTTPS-шлюз публикации в config.php.');
             $state = stateRead($storage); $base = (string)($state['deployed_commit'] ?? '');
             $target = (string)($_SESSION['head_sha'] ?? '');
             $all = $_SESSION['changes'] ?? [];
@@ -126,33 +141,17 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $deployableBefore = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
             if (!$selected && $deployableBefore) throw new RuntimeException('Не выбраны файлы.');
             if (count($selected) > (int)($config['max_files_per_deploy'] ?? 100)) throw new RuntimeException('Слишком много файлов за одну публикацию.');
-            $backupRoot = $storage . '/backups/' . date('Ymd-His');
             $done = [];
             foreach ($selected as $path) {
                 $item = null; foreach ($all as $f) if ($f['path'] === $path) { $item = $f; break; }
                 if (!$item || $item['status'] === 'removed') continue;
-                $dest = $siteRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $path);
-                $parent = dirname($dest);
-                if (!str_starts_with($dest, $siteRoot . DIRECTORY_SEPARATOR) && $dest !== $siteRoot) throw new RuntimeException('Недопустимый путь: ' . $path);
-                if (!is_dir($parent) && !mkdir($parent, 0755, true) && !is_dir($parent)) throw new RuntimeException('Не удалось создать каталог: ' . $path);
-                $realParent = realpath($parent);
-                if ($realParent === false || !str_starts_with($realParent . DIRECTORY_SEPARATOR, $siteRoot . DIRECTORY_SEPARATOR)) {
-                    throw new RuntimeException('Путь через символическую ссылку за пределы сайта запрещён: ' . $path);
-                }
-                if (is_link($dest)) throw new RuntimeException('Замена символических ссылок запрещена: ' . $path);
-                if (is_file($dest)) {
-                    $backup = $backupRoot . '/' . $path;
-                    if (!is_dir(dirname($backup))) mkdir(dirname($backup), 0700, true);
-                    if (!copy($dest, $backup)) throw new RuntimeException('Не удалось создать резервную копию: ' . $path);
-                }
                 $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
                 $file = api($config, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($target));
                 if (($file['type'] ?? '') !== 'file' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул содержимое файла: ' . $path);
-                $raw = base64_decode(str_replace(["\r","\n"], '', (string)$file['content']), true);
+                $raw = base64_decode(str_replace(["\\r","\\n"], '', (string)$file['content']), true);
                 if ($raw === false) throw new RuntimeException('Не удалось декодировать файл: ' . $path);
                 if (strlen($raw) > (int)($config['max_file_bytes'] ?? 10485760)) throw new RuntimeException('Файл превышает установленный лимит: ' . $path);
-                $tmp = $dest . '.igromir-tmp-' . bin2hex(random_bytes(4));
-                if (file_put_contents($tmp, $raw, LOCK_EX) === false || !rename($tmp, $dest)) { @unlink($tmp); throw new RuntimeException('Не удалось записать файл: ' . $path); }
+                gatewayDeploy($config, $path, $raw);
                 $done[] = $path; logLine($storage, 'DEPLOY ' . $path . ' commit=' . $target);
             }
             $deployable = $deployableBefore;
@@ -187,5 +186,5 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
 <?php if ($changes): ?><section class="panel"><h2>Изменённые файлы · <?=count($changes)?></h2><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
 <?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted"><?= (int)$f['changes'] ?> строк изменений</div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status)?></span></label><?php endforeach; ?>
 <div class="actions"><button class="btn" name="deploy" value="1" onclick="return confirm('Создать резервные копии и опубликовать выбранные файлы?')">Опубликовать выбранные</button></div></form></section><?php endif; ?>
-<section class="panel"><h2>Безопасность</h2><p class="muted">Корень сайта: <?= $siteRoot ? h($siteRoot) : 'Не настроен или нет прав на запись' ?>. Перед заменой существующие файлы копируются в storage/backups. Удалённые файлы не удаляются.</p><p class="muted">Журнал: storage/deploy.log</p></section>
+<section class="panel"><h2>Безопасность</h2><p class="muted">Корень сайта: <?=h($siteRoot !== '' ? $siteRoot : 'не указан')?>. Шлюз: <?= $gatewayReady ? 'настроен' : 'не настроен' ?>. Резервные копии создаются на основном сайте. Удалённые файлы не удаляются.</p><p class="muted">Журнал: storage/deploy.log</p></section>
 <?php endif; ?></main><script>const all=document.getElementById('all');if(all){all.addEventListener('change',()=>document.querySelectorAll('input[name="paths[]"]:not(:disabled)').forEach(x=>x.checked=all.checked));}</script></body></html>

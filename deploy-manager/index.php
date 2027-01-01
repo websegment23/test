@@ -146,12 +146,16 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $done[] = $path; logLine($storage, 'DEPLOY ' . $path . ' commit=' . $target);
             }
             $deployable = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
-            $selectedDeployable = array_values(array_filter($selected, fn($p) => count(array_filter($deployable, fn($f) => $f['path'] === $p)) > 0));
-            if (count($selectedDeployable) === count($deployable)) {
-                stateWrite($storage, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM)]);
-                $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Версия GitHub отмечена как опубликованная. Удалённые файлы не тронуты.';
+            $pending = (($state['pending_commit'] ?? '') === $target) ? (array)($state['pending_paths'] ?? []) : [];
+            $pending = array_values(array_unique(array_merge($pending, $done)));
+            $required = array_column($deployable, 'path');
+            $complete = count(array_diff($required, $pending)) === 0;
+            if ($complete) {
+                stateWrite($storage, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
+                $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Все публикуемые изменения обработаны. Удалённые файлы не тронуты.';
                 $_SESSION['changes'] = [];
             } else {
+                stateWrite($storage, ['deployed_commit' => $base, 'pending_commit' => $target, 'pending_paths' => $pending]);
                 $notice = 'Опубликовано файлов: ' . count($done) . '. Остальные изменения остаются в списке для следующей публикации.';
                 $_SESSION['changes'] = $all;
             }

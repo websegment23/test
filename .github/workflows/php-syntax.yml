@@ -7,6 +7,12 @@ on:
     paths:
       - 'deploy-manager/**/*.php'
       - '.github/workflows/php-syntax.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'deploy-manager/**/*.php'
+      - '.github/workflows/php-syntax.yml'
   workflow_dispatch:
     inputs:
       run_check:
@@ -27,6 +33,7 @@ jobs:
     # Manual runs remain available from the Actions tab.
     if: >-
       (github.event_name == 'push' && vars.PHP_LINT_ENABLED != 'false') ||
+      (github.event_name == 'pull_request') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_check)
     steps:
       - name: Check out repository

@@ -1,0 +1,167 @@
+<?php
+declare(strict_types=1);
+session_start();
+
+$configFile = __DIR__ . '/config.php';
+if (!is_file($configFile)) {
+    http_response_code(503);
+    exit('Не настроено. Скопируйте config.example.php в config.php и заполните настройки. См. README.md.');
+}
+$config = require $configFile;
+$storage = rtrim((string)($config['storage_dir'] ?? (__DIR__ . '/storage')), '/');
+$siteRoot = realpath((string)($config['site_root'] ?? ''));
+if (!$siteRoot || !is_dir($siteRoot) || !is_writable($siteRoot)) {
+    $siteRoot = null;
+}
+if (!is_dir($storage)) { @mkdir($storage, 0700, true); }
+if (!is_dir($storage) || !is_writable($storage)) { http_response_code(500); exit('Нет прав записи в storage.'); }
+
+function h(string $s): string { return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
+function api(array $cfg, string $endpoint): array {
+    if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');
+    $url = 'https://api.github.com' . $endpoint;
+    $ch = curl_init($url);
+    $headers = ['Accept: application/vnd.github+json', 'User-Agent: Igromir-Deploy/0.1'];
+    $token = trim((string)($cfg['github_token'] ?? ''));
+    if ($token !== '' && $token !== 'PASTE_FINE_GRAINED_TOKEN_HERE') $headers[] = 'Authorization: Bearer ' . $token;
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $headers, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 45]);
+    $body = curl_exec($ch); $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch); curl_close($ch);
+    if ($body === false) throw new RuntimeException('Ошибка GitHub API: ' . $err);
+    $data = json_decode((string)$body, true);
+    if ($status < 200 || $status >= 300 || !is_array($data)) {
+        $message = is_array($data) ? (string)($data['message'] ?? 'Неизвестная ошибка') : 'Некорректный ответ';
+        throw new RuntimeException('GitHub API (' . $status . '): ' . $message);
+    }
+    return $data;
+}
+function stateRead(string $storage): array {
+    $p = $storage . '/state.json';
+    if (!is_file($p)) return [];
+    $v = json_decode((string)file_get_contents($p), true);
+    return is_array($v) ? $v : [];
+}
+function stateWrite(string $storage, array $state): void {
+    $tmp = $storage . '/state.tmp';
+    file_put_contents($tmp, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    rename($tmp, $storage . '/state.json');
+}
+function safeRelative(string $path): bool {
+    if ($path === '' || str_contains($path, "\0") || str_starts_with($path, '/') || str_contains($path, '\\')) return false;
+    foreach (explode('/', $path) as $part) if ($part === '' || $part === '.' || $part === '..') return false;
+    $lower = strtolower($path);
+    foreach (['.git/', '.env', 'config.php', 'storage/', 'vendor/', 'composer.lock'] as $blocked) {
+        if (str_contains($lower, $blocked)) return false;
+    }
+    return true;
+}
+function logLine(string $storage, string $message): void {
+    file_put_contents($storage . '/deploy.log', '[' . date('Y-m-d H:i:s') . '] ' . $message . PHP_EOL, FILE_APPEND | LOCK_EX);
+}
+function csrf(): string {
+    if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32));
+    return (string)$_SESSION['csrf'];
+}
+function requireCsrf(): void {
+    if (!hash_equals((string)($_SESSION['csrf'] ?? ''), (string)($_POST['csrf'] ?? ''))) throw new RuntimeException('Проверка безопасности не пройдена. Обновите страницу.');
+}
+
+$error = ''; $notice = ''; $changes = $_SESSION['changes'] ?? []; $headSha = (string)($_SESSION['head_sha'] ?? '');
+if (isset($_POST['logout'])) { requireCsrf(); $_SESSION = []; session_destroy(); header('Location: ./'); exit; }
+if (isset($_POST['login'])) {
+    $hash = (string)($config['admin_password_hash'] ?? '');
+    if ($hash !== '' && password_verify((string)($_POST['password'] ?? ''), $hash)) {
+        session_regenerate_id(true); $_SESSION['auth'] = true; $_SESSION['csrf'] = bin2hex(random_bytes(32)); header('Location: ./'); exit;
+    }
+    $error = 'Неверный пароль.';
+}
+$logged = !empty($_SESSION['auth']);
+if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) && !isset($_POST['logout'])) {
+    try {
+        requireCsrf();
+        $owner = rawurlencode((string)$config['github_owner']); $repo = rawurlencode((string)$config['github_repo']);
+        $branch = rawurlencode((string)($config['github_branch'] ?? 'main'));
+        if (isset($_POST['scan'])) {
+            $commit = api($config, "/repos/$owner/$repo/commits/$branch");
+            $headSha = (string)$commit['sha'];
+            $state = stateRead($storage);
+            $base = (string)($state['deployed_commit'] ?? '');
+            if ($base === '') {
+                stateWrite($storage, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
+                $changes = []; $notice = 'Начальная точка сохранена. Сейчас сайт не обновлялся; следующие коммиты появятся в списке.';
+            } elseif ($base === $headSha) {
+                $changes = []; $notice = 'Изменений относительно последней опубликованной версии нет.';
+            } else {
+                $cmp = api($config, "/repos/$owner/$repo/compare/" . rawurlencode($base) . '...' . rawurlencode($headSha));
+                $changes = [];
+                foreach (($cmp['files'] ?? []) as $f) {
+                    $path = (string)($f['filename'] ?? '');
+                    if (!safeRelative($path)) continue;
+                    $changes[] = ['path'=>$path, 'status'=>(string)($f['status'] ?? 'modified'), 'changes'=>(int)($f['changes'] ?? 0), 'sha'=>(string)($f['sha'] ?? '')];
+                }
+                $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
+                $notice = 'Найдено изменений: ' . count($changes) . '. Выберите файлы для публикации.';
+            }
+            $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
+        }
+        if (isset($_POST['deploy'])) {
+            $state = stateRead($storage); $base = (string)($state['deployed_commit'] ?? '');
+            $target = (string)($_SESSION['head_sha'] ?? '');
+            $all = $_SESSION['changes'] ?? [];
+            if ($base === '' || $target === '' || !$all) throw new RuntimeException('Сначала выполните проверку GitHub и убедитесь, что есть изменения.');
+            $selected = array_values(array_intersect(array_map('strval', $_POST['paths'] ?? []), array_column($all, 'path')));
+            if (!$selected) throw new RuntimeException('Не выбраны файлы.');
+            if (count($selected) > (int)($config['max_files_per_deploy'] ?? 100)) throw new RuntimeException('Слишком много файлов за одну публикацию.');
+            $backupRoot = $storage . '/backups/' . date('Ymd-His');
+            $done = [];
+            foreach ($selected as $path) {
+                $item = null; foreach ($all as $f) if ($f['path'] === $path) { $item = $f; break; }
+                if (!$item || $item['status'] === 'removed') continue;
+                $dest = $siteRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $path);
+                $parent = dirname($dest);
+                if (!str_starts_with($dest, $siteRoot . DIRECTORY_SEPARATOR) && $dest !== $siteRoot) throw new RuntimeException('Недопустимый путь: ' . $path);
+                if (!is_dir($parent) && !mkdir($parent, 0755, true) && !is_dir($parent)) throw new RuntimeException('Не удалось создать каталог: ' . $path);
+                if (is_file($dest)) {
+                    $backup = $backupRoot . '/' . $path;
+                    if (!is_dir(dirname($backup))) mkdir(dirname($backup), 0700, true);
+                    if (!copy($dest, $backup)) throw new RuntimeException('Не удалось создать резервную копию: ' . $path);
+                }
+                $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
+                $file = api($config, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($target));
+                if (($file['type'] ?? '') !== 'file' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул содержимое файла: ' . $path);
+                $raw = base64_decode(str_replace(["\r","\n"], '', (string)$file['content']), true);
+                if ($raw === false) throw new RuntimeException('Не удалось декодировать файл: ' . $path);
+                if (strlen($raw) > (int)($config['max_file_bytes'] ?? 10485760)) throw new RuntimeException('Файл превышает установленный лимит: ' . $path);
+                $tmp = $dest . '.igromir-tmp-' . bin2hex(random_bytes(4));
+                if (file_put_contents($tmp, $raw, LOCK_EX) === false || !rename($tmp, $dest)) { @unlink($tmp); throw new RuntimeException('Не удалось записать файл: ' . $path); }
+                $done[] = $path; logLine($storage, 'DEPLOY ' . $path . ' commit=' . $target);
+            }
+            $deployable = array_values(array_filter($all, fn($f) => $f['status'] !== 'removed'));
+            $selectedDeployable = array_values(array_filter($selected, fn($p) => count(array_filter($deployable, fn($f) => $f['path'] === $p)) > 0));
+            if (count($selectedDeployable) === count($deployable)) {
+                stateWrite($storage, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM)]);
+                $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Версия GitHub отмечена как опубликованная. Удалённые файлы не тронуты.';
+                $_SESSION['changes'] = [];
+            } else {
+                $notice = 'Опубликовано файлов: ' . count($done) . '. Остальные изменения остаются в списке для следующей публикации.';
+                $_SESSION['changes'] = $all;
+            }
+            logLine($storage, 'RESULT ' . $notice);
+            $changes = $_SESSION['changes'];
+        }
+    } catch (Throwable $e) { $error = $e->getMessage(); logLine($storage, 'ERROR ' . $e->getMessage()); }
+}
+?><!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Игромир — обновления</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#101522;color:#edf1fa}*{box-sizing:border-box}body{margin:0;padding:28px 16px;background:radial-gradient(circle at 15% 0,#243456 0,transparent 36%),#101522}.wrap{max-width:980px;margin:auto}.top,.panel{background:#192235;border:1px solid #2d3b55;border-radius:16px;padding:20px;margin-bottom:16px}.top{display:flex;justify-content:space-between;align-items:center;gap:12px}h1{font-size:22px;margin:0}h2{font-size:17px;margin:0 0 14px}.muted{color:#9eabc2;font-size:13px}.btn{border:0;border-radius:9px;padding:11px 16px;background:#7564dc;color:white;font-weight:650;cursor:pointer}.btn.secondary{background:#34435e}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.notice,.error{padding:12px 14px;border-radius:10px;margin-bottom:16px;background:#173c35;color:#a8f0d7}.error{background:#48252d;color:#ffc0c8}.file{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-bottom:1px solid #2d3b55}.file:last-child{border:0}.file code{overflow-wrap:anywhere;color:#e1e8f7}.tag{font-size:11px;border-radius:20px;padding:4px 8px;background:#34435e;color:#dce6fa}.tag.added{background:#174d42}.tag.removed{background:#60333a}.login{max-width:420px;margin:10vh auto}.input{width:100%;padding:12px;border-radius:9px;border:1px solid #43516b;background:#101827;color:white;margin:10px 0 14px}button:focus,input:focus{outline:2px solid #a89cff;outline-offset:2px}
+</style></head><body><main class="wrap">
+<?php if (!$logged): ?><section class="panel login"><h1>Игромир · Deploy</h1><p class="muted">Вход в менеджер обновлений</p><?php if ($error): ?><div class="error"><?=h($error)?></div><?php endif; ?><form method="post"><label>Пароль администратора</label><input class="input" type="password" name="password" required autofocus><button class="btn" name="login" value="1">Войти</button></form></section>
+<?php else: ?>
+<header class="top"><div><h1>Игромир · Deploy</h1><div class="muted">Репозиторий <?=h($config['github_owner'].'/'.$config['github_repo'])?> · <?=h($config['github_branch'] ?? 'main')?></div></div><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn secondary" name="logout" value="1">Выйти</button></form></header>
+<?php if ($notice): ?><div class="notice"><?=h($notice)?></div><?php endif; ?><?php if ($error): ?><div class="error"><?=h($error)?></div><?php endif; ?>
+<section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
+<?php if ($changes): ?><section class="panel"><h2>Изменённые файлы · <?=count($changes)?></h2><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
+<?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted"><?= (int)$f['changes'] ?> строк изменений</div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status)?></span></label><?php endforeach; ?>
+<div class="actions"><button class="btn" name="deploy" value="1" onclick="return confirm('Создать резервные копии и опубликовать выбранные файлы?')">Опубликовать выбранные</button></div></form></section><?php endif; ?>
+<section class="panel"><h2>Безопасность</h2><p class="muted">Корень сайта: <?= $siteRoot ? h($siteRoot) : 'Не настроен или нет прав на запись' ?>. Перед заменой существующие файлы копируются в storage/backups. Удалённые файлы не удаляются.</p><p class="muted">Журнал: storage/deploy.log</p></section>
+<?php endif; ?></main><script>const all=document.getElementById('all');if(all){all.addEventListener('change',()=>document.querySelectorAll('input[name="paths[]"]:not(:disabled)').forEach(x=>x.checked=all.checked));}</script></body></html>

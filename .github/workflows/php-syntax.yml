@@ -1,0 +1,53 @@
+name: PHP syntax check
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'deploy-manager/**/*.php'
+      - '.github/workflows/php-syntax.yml'
+  workflow_dispatch:
+    inputs:
+      run_check:
+        description: Run PHP syntax validation
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  php-lint:
+    name: PHP 8.1 syntax
+    runs-on: ubuntu-latest
+    # Automatic runs are enabled by default. Set repository variable
+    # PHP_LINT_ENABLED to the exact string "false" to disable push-triggered runs.
+    # Manual runs remain available from the Actions tab.
+    if: >-
+      (github.event_name == 'push' && vars.PHP_LINT_ENABLED != 'false') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_check)
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.1'
+          coverage: none
+
+      - name: Check PHP syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(find deploy-manager -type f -name '*.php' -print0)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No PHP files found in deploy-manager/"
+            exit 0
+          fi
+          for file in "${files[@]}"; do
+            echo "Checking: $file"
+            php -l "$file"
+          done

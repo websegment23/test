@@ -45,12 +45,12 @@ function diffContentAt(array $cfg, string $owner, string $repo, string $path, st
     $file = api($cfg, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($ref));
     if (($file['type'] ?? '') !== 'file' || ($file['encoding'] ?? '') !== 'base64' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул текстовое содержимое файла.');
     $raw = base64_decode(str_replace(["\\r", "\\n"], '', (string)$file['content']), true);
-    if ($raw === false || str_contains($raw, "\\0")) throw new RuntimeException('Файл бинарный или его содержимое не удалось декодировать.');
+    if ($raw === false || str_contains($raw, "\0")) throw new RuntimeException('Файл бинарный или его содержимое не удалось декодировать.');
     return $raw;
 }
 function makeFallbackDiff(string $old, string $new): string {
     if ($old === $new) return '';
-    if (strlen($old) > 1048576 || strlen($new) > 1048576 || str_contains($old, "\\0") || str_contains($new, "\\0")) return '';
+    if (strlen($old) > 1048576 || strlen($new) > 1048576 || str_contains($old, "\0") || str_contains($new, "\0")) return '';
     $a = preg_split('/\\r?\\n/', $old) ?: [];
     $b = preg_split('/\\r?\\n/', $new) ?: [];
     if (count($a) > 5000 || count($b) > 5000) return '';
@@ -65,7 +65,9 @@ function makeFallbackDiff(string $old, string $new): string {
     for ($i=$start; $i<$prefix; $i++) $out[] = ' ' . $a[$i];
     for ($i=$prefix; $i<count($a)-$suffix; $i++) $out[] = '-' . $a[$i];
     for ($i=$prefix; $i<count($b)-$suffix; $i++) $out[] = '+' . $b[$i];
-    for ($i=count($a)-$suffix; $i<count($a) && $suffix>0 && $i<count($aEnd ? $a : []); $i++) $out[] = ' ' . $a[$i];
+    $tailStart = count($a)-$suffix;
+    $tailEnd = min(count($a), $tailStart+3);
+    for ($i=$tailStart; $i<$tailEnd && $suffix>0; $i++) $out[] = ' ' . $a[$i];
     return implode("\\n", $out);
 }
 function api(array $cfg, string $endpoint): array {

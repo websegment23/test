@@ -162,7 +162,7 @@ function deploymentPath(string $path): ?string {
         if (str_contains($lower, $blocked)) return null;
     }
     if (in_array($target, ['.htaccess', 'install.php', 'unpack.php', 'db/tables.sql', 'favicon.ico', 'images/login-logo.png'], true)) return null;
-    foreach (['games/', 'files/', 'admin/tmp/', 'thumbs/'] as $prefix) if (str_starts_with($target, $prefix)) return null;
+    foreach (['games/', 'files/', 'admin/tmp/', 'thumbs/', 'db/migrations/'] as $prefix) if (str_starts_with($target, $prefix)) return null;
     if (str_starts_with($target, 'content/') && !str_starts_with($target, 'content/themes/')) return null;
     if (preg_match('~^images/site-logo\\.(?:jpg|jpeg|png|gif)$~i', $target)) return null;
     return $target;

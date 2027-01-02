@@ -75,6 +75,19 @@ function stateWrite(string $storage, array $state): void {
     @chmod($tmp, 0600);
     if (!rename($tmp, $storage . '/state.json')) { @unlink($tmp); throw new RuntimeException('Не удалось сохранить состояние менеджера.'); }
 }
+function stateForBranch(array $state, string $branch, string $defaultBranch): array {
+    if (isset($state['branches']) && is_array($state['branches']) && isset($state['branches'][$branch]) && is_array($state['branches'][$branch])) return $state['branches'][$branch];
+    if ($branch === $defaultBranch && !empty($state['deployed_commit'])) {
+        return array_intersect_key($state, array_flip(['deployed_commit','initialized_at','deployed_at','pending_commit','pending_paths']));
+    }
+    return [];
+}
+function stateSaveBranch(string $storage, array $state, string $branch, array $branchState): void {
+    unset($state['deployed_commit'], $state['initialized_at'], $state['deployed_at'], $state['pending_commit'], $state['pending_paths']);
+    if (!isset($state['branches']) || !is_array($state['branches'])) $state['branches'] = [];
+    $state['branches'][$branch] = $branchState;
+    stateWrite($storage, $state);
+}
 function safeRelative(string $path): bool {
     if ($path === '' || str_contains($path, "\0") || str_starts_with($path, '/') || str_contains($path, '\\')) return false;
     foreach (explode('/', $path) as $part) if ($part === '' || $part === '.' || $part === '..') return false;
@@ -105,18 +118,51 @@ if (isset($_POST['login'])) {
     $error = 'Неверный пароль.';
 }
 $logged = !empty($_SESSION['auth']);
+$defaultBranch = (string)($config['github_branch'] ?? 'main');
+if (empty($_SESSION['selected_branch'])) $_SESSION['selected_branch'] = $defaultBranch;
+$selectedBranch = (string)$_SESSION['selected_branch'];
+$branches = [];
+if ($logged) {
+    try {
+        $ownerForBranches = rawurlencode((string)$config['github_owner']);
+        $repoForBranches = rawurlencode((string)$config['github_repo']);
+        $branchData = api($config, "/repos/$ownerForBranches/$repoForBranches/branches?per_page=100");
+        foreach ($branchData as $branchItem) {
+            $name = (string)($branchItem['name'] ?? '');
+            if ($name !== '' && !str_contains($name, "\0")) $branches[] = $name;
+        }
+        if (!in_array($selectedBranch, $branches, true)) $selectedBranch = $defaultBranch;
+        if (!in_array($defaultBranch, $branches, true)) $branches[] = $defaultBranch;
+        $_SESSION['selected_branch'] = $selectedBranch;
+    } catch (Throwable $branchError) {
+        $branches = [$defaultBranch];
+        $error = 'Не удалось получить список веток: ' . $branchError->getMessage();
+    }
+}
 if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) && !isset($_POST['logout'])) {
     try {
         requireCsrf();
         $owner = rawurlencode((string)$config['github_owner']); $repo = rawurlencode((string)$config['github_repo']);
-        $branch = rawurlencode((string)($config['github_branch'] ?? 'main'));
+        $branchName = (string)($_SESSION['selected_branch'] ?? $defaultBranch);
+        $branch = rawurlencode($branchName);
+        if (isset($_POST['choose_branch'])) {
+            $requestedBranch = (string)($_POST['branch'] ?? '');
+            if (!in_array($requestedBranch, $branches, true)) throw new RuntimeException('Выбранная ветка отсутствует в доступном списке GitHub.');
+            $_SESSION['selected_branch'] = $requestedBranch;
+            $_SESSION['changes'] = []; $_SESSION['head_sha'] = ''; $_SESSION['changes_branch'] = '';
+            unset($_SESSION['deploy_results']);
+            $selectedBranch = $requestedBranch;
+            $changes = []; $headSha = '';
+            $notice = 'Выбрана ветка ' . $requestedBranch . '. Теперь проверьте её изменения.';
+        }
         if (isset($_POST['scan'])) {
             $commit = api($config, "/repos/$owner/$repo/commits/$branch");
             $headSha = (string)$commit['sha'];
             $state = stateRead($storage);
-            $base = (string)($state['deployed_commit'] ?? '');
+            $branchState = stateForBranch($state, $branchName, $defaultBranch);
+            $base = (string)($branchState['deployed_commit'] ?? '');
             if ($base === '') {
-                stateWrite($storage, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
+                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
                 $changes = []; $notice = 'Начальная точка сохранена. Сейчас сайт не обновлялся; следующие коммиты появятся в списке.';
             } elseif ($base === $headSha) {
                 $changes = []; $notice = 'Изменений относительно последней опубликованной версии нет.';
@@ -129,14 +175,17 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                     if (!safeRelative($path)) continue;
                     $changes[] = ['path'=>$path, 'status'=>(string)($f['status'] ?? 'modified'), 'changes'=>(int)($f['changes'] ?? 0), 'additions'=>(int)($f['additions'] ?? 0), 'deletions'=>(int)($f['deletions'] ?? 0), 'sha'=>(string)($f['sha'] ?? '')];
                 }
-                $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
-                $notice = 'Найдено изменений: ' . count($changes) . '. Выберите файлы для публикации.';
+                $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
+                $notice = 'Найдено изменений в ветке ' . $branchName . ': ' . count($changes) . '. Выберите файлы для публикации.';
             }
-            $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha;
+            $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
         }
         if (isset($_POST['deploy'])) {
             if (!$gatewayReady) throw new RuntimeException('Сначала настройте HTTPS-шлюз публикации в config.php.');
-            $state = stateRead($storage); $base = (string)($state['deployed_commit'] ?? '');
+            if ((string)($_SESSION['changes_branch'] ?? '') !== $branchName) throw new RuntimeException('Список изменений относится к другой ветке. Повторите проверку выбранной ветки.');
+            $state = stateRead($storage);
+            $branchState = stateForBranch($state, $branchName, $defaultBranch);
+            $base = (string)($branchState['deployed_commit'] ?? '');
             $target = (string)($_SESSION['head_sha'] ?? '');
             $all = $_SESSION['changes'] ?? [];
             if ($base === '' || $target === '' || !$all) throw new RuntimeException('Сначала выполните проверку GitHub и убедитесь, что есть изменения.');
@@ -163,16 +212,16 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             }
             $_SESSION['deploy_results'] = $results;
             $deployable = $deployableBefore;
-            $pending = (($state['pending_commit'] ?? '') === $target) ? (array)($state['pending_paths'] ?? []) : [];
+            $pending = (($branchState['pending_commit'] ?? '') === $target) ? (array)($branchState['pending_paths'] ?? []) : [];
             $pending = array_values(array_unique(array_merge($pending, $done)));
             $required = array_column($deployable, 'path');
             $complete = count(array_diff($required, $pending)) === 0 && (!$hasRemoved || $removedAcknowledged);
             if ($complete) {
-                stateWrite($storage, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
+                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
                 $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Все публикуемые изменения обработаны. Удалённые файлы не тронуты.';
                 $_SESSION['changes'] = [];
             } else {
-                stateWrite($storage, ['deployed_commit' => $base, 'pending_commit' => $target, 'pending_paths' => $pending]);
+                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $base, 'pending_commit' => $target, 'pending_paths' => $pending]);
                 $notice = 'Опубликовано файлов: ' . count($done) . '. Остальные изменения остаются в списке для следующей публикации.';
                 $_SESSION['changes'] = $all;
             }
@@ -188,9 +237,9 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
 </style></head><body><main class="wrap">
 <?php if (!$logged): ?><section class="panel login"><h1>Игромир · Deploy</h1><p class="muted">Вход в менеджер обновлений</p><?php if ($error): ?><div class="error"><?=h($error)?></div><?php endif; ?><form method="post"><label>Пароль администратора</label><input class="input" type="password" name="password" required autofocus><button class="btn" name="login" value="1">Войти</button></form></section>
 <?php else: ?>
-<header class="top"><div><h1>Игромир · Deploy</h1><div class="muted">Репозиторий <?=h($config['github_owner'].'/'.$config['github_repo'])?> · <?=h($config['github_branch'] ?? 'main')?></div></div><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn secondary" name="logout" value="1">Выйти</button></form></header>
+<header class="top"><div><h1>Игромир · Deploy</h1><div class="muted">Репозиторий <?=h($config['github_owner'].'/'.$config['github_repo'])?> · активная ветка: <?=h($selectedBranch)?></div></div><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn secondary" name="logout" value="1">Выйти</button></form></header>
 <?php if ($notice): ?><div class="notice"><?=h($notice)?></div><?php endif; ?><?php if ($error): ?><div class="error"><?=h($error)?></div><?php endif; ?>
-<section class="panel"><h2>Состояние публикации</h2><?php $savedState=stateRead($storage); ?><p class="muted">Последняя полностью опубликованная версия: <?=h(!empty($savedState['deployed_at']) ? date('d.m.Y H:i', strtotime((string)$savedState['deployed_at'])) : (!empty($savedState['initialized_at']) ? 'исходная точка от '.date('d.m.Y H:i', strtotime((string)$savedState['initialized_at'])) : 'ещё не задана'))?></p><?php if (!empty($savedState['deployed_commit'])): ?><p class="muted">Коммит: <code><?=h(substr((string)$savedState['deployed_commit'],0,12))?></code></p><?php endif; ?><?php if (!empty($savedState['pending_paths'])): ?><p class="muted">Ожидают публикации: <?=count((array)$savedState['pending_paths'])?> файлов.</p><?php endif; ?></section><section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
+<section class="panel"><h2>Источник публикации</h2><form method="post" class="actions" style="margin-top:0"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><select class="input" style="max-width:420px;margin:0" name="branch"><?php foreach($branches as $branchOption): ?><option value="<?=h($branchOption)?>" <?=$branchOption===$selectedBranch?'selected':''?>><?=h($branchOption)?></option><?php endforeach; ?></select><button class="btn secondary" name="choose_branch" value="1">Выбрать ветку</button></form><p class="muted">Публикация будет загружать файлы из выбранной ветки. История публикаций каждой ветки хранится отдельно.</p></section><section class="panel"><h2>Состояние публикации · <?=h($selectedBranch)?></h2><?php $savedState=stateForBranch(stateRead($storage), $selectedBranch, $defaultBranch); ?><p class="muted">Последняя полностью опубликованная версия: <?=h(!empty($savedState['deployed_at']) ? date('d.m.Y H:i', strtotime((string)$savedState['deployed_at'])) : (!empty($savedState['initialized_at']) ? 'исходная точка от '.date('d.m.Y H:i', strtotime((string)$savedState['initialized_at'])) : 'ещё не задана'))?></p><?php if (!empty($savedState['deployed_commit'])): ?><p class="muted">Коммит: <code><?=h(substr((string)$savedState['deployed_commit'],0,12))?></code></p><?php endif; ?><?php if (!empty($savedState['pending_paths'])): ?><p class="muted">Ожидают публикации: <?=count((array)$savedState['pending_paths'])?> файлов.</p><?php endif; ?></section><section class="panel"><h2>Проверка GitHub</h2><p class="muted">Сравнение с последней полностью опубликованной версией. Удаления отображаются, но автоматически не выполняются.</p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><button class="btn" name="scan" value="1">Проверить изменения</button></form></section>
 <?php if ($changes): ?><section class="panel"><h2>Изменения · <?=count($changes)?></h2><p class="muted"><?php $counts=['added'=>0,'modified'=>0,'removed'=>0]; foreach($changes as $cf){$k=$cf['status'];if(isset($counts[$k]))$counts[$k]++;} ?>Новых: <?=$counts['added']?> · Изменённых: <?=$counts['modified']?> · Удалённых: <?=$counts['removed']?></p><form method="post"><input type="hidden" name="csrf" value="<?=h(csrf())?>"><div class="file"><label><input type="checkbox" id="all"> Выбрать все</label></div>
 <?php foreach ($changes as $i=>$f): $status=$f['status']; ?><label class="file"><input type="checkbox" name="paths[]" value="<?=h($f['path'])?>" <?= $status==='removed'?'disabled':'' ?>><span style="flex:1"><code><?=h($f['path'])?></code><div class="muted">+<?= (int)($f['additions']??0) ?> / −<?= (int)($f['deletions']??0) ?> строк · всего <?= (int)$f['changes'] ?></div></span><span class="tag <?= $status==='added'?'added':($status==='removed'?'removed':'') ?>"><?=h($status==='added'?'новый':($status==='removed'?'удалён в GitHub':'изменён'))?></span></label><?php endforeach; ?>
 <?php if (count(array_filter($changes, fn($f) => $f['status'] === 'removed')) > 0): ?><label class="file"><input type="checkbox" name="acknowledge_removed" value="1" required><span>Подтверждаю: удалённые в GitHub файлы останутся на сайте и не будут удалены.</span></label><?php endif; ?>

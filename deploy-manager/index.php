@@ -82,9 +82,12 @@ function stateForBranch(array $state, string $branch, string $defaultBranch): ar
     }
     return [];
 }
-function stateSaveBranch(string $storage, array $state, string $branch, array $branchState): void {
-    unset($state['deployed_commit'], $state['initialized_at'], $state['deployed_at'], $state['pending_commit'], $state['pending_paths']);
+function stateSaveBranch(string $storage, array $state, string $branch, string $defaultBranch, array $branchState): void {
     if (!isset($state['branches']) || !is_array($state['branches'])) $state['branches'] = [];
+    if (!empty($state['deployed_commit']) && !isset($state['branches'][$defaultBranch])) {
+        $state['branches'][$defaultBranch] = array_intersect_key($state, array_flip(['deployed_commit','initialized_at','deployed_at','pending_commit','pending_paths']));
+    }
+    unset($state['deployed_commit'], $state['initialized_at'], $state['deployed_at'], $state['pending_commit'], $state['pending_paths']);
     $state['branches'][$branch] = $branchState;
     stateWrite($storage, $state);
 }
@@ -166,11 +169,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $base = (string)($defaultState['deployed_commit'] ?? '');
                 if ($base !== '') {
                     $branchState = ['deployed_commit' => $base, 'initialized_at' => date(DATE_ATOM)];
-                    stateSaveBranch($storage, $state, $branchName, $branchState);
+                    stateSaveBranch($storage, $state, $branchName, $defaultBranch, $branchState);
                 }
             }
             if ($base === '') {
-                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
+                stateSaveBranch($storage, $state, $branchName, $defaultBranch, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
                 $changes = []; $notice = 'Начальная точка сохранена. Сейчас сайт не обновлялся; следующие коммиты появятся в списке.';
             } elseif ($base === $headSha) {
                 $changes = []; $notice = 'Изменений относительно последней опубликованной версии нет.';
@@ -225,11 +228,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $required = array_column($deployable, 'path');
             $complete = count(array_diff($required, $pending)) === 0 && (!$hasRemoved || $removedAcknowledged);
             if ($complete) {
-                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
+                stateSaveBranch($storage, $state, $branchName, $defaultBranch, ['deployed_commit' => $target, 'deployed_at' => date(DATE_ATOM), 'pending_commit' => '', 'pending_paths' => []]);
                 $notice = 'Опубликованы выбранные файлы: ' . count($done) . '. Все публикуемые изменения обработаны. Удалённые файлы не тронуты.';
                 $_SESSION['changes'] = [];
             } else {
-                stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $base, 'pending_commit' => $target, 'pending_paths' => $pending]);
+                stateSaveBranch($storage, $state, $branchName, $defaultBranch, ['deployed_commit' => $base, 'pending_commit' => $target, 'pending_paths' => $pending]);
                 $notice = 'Опубликовано файлов: ' . count($done) . '. Остальные изменения остаются в списке для следующей публикации.';
                 $_SESSION['changes'] = $all;
             }

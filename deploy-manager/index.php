@@ -150,14 +150,36 @@ function stateSaveBranch(string $storage, array $state, string $branch, string $
     $state['branches'][$branch] = $branchState;
     stateWrite($storage, $state);
 }
-function safeRelative(string $path): bool {
-    if ($path === '' || str_contains($path, "\0") || str_starts_with($path, '/') || str_contains($path, '\\')) return false;
-    foreach (explode('/', $path) as $part) if ($part === '' || $part === '.' || $part === '..') return false;
-    $lower = strtolower($path);
-    foreach (['.git/', '.env', 'config.php', 'storage/', 'vendor/', 'composer.lock'] as $blocked) {
-        if (str_contains($lower, $blocked)) return false;
+function deploymentPath(string $path): ?string {
+    if (str_starts_with($path, 'public_html/')) $target = substr($path, strlen('public_html/'));
+    elseif (str_starts_with($path, 'cms/')) $target = substr($path, strlen('cms/')); // legacy repository layout
+    elseif (str_starts_with($path, 'custom/')) $target = $path;
+    else return null;
+    if ($target === '' || str_contains($target, "\0") || str_starts_with($target, '/') || str_contains($target, '\\')) return null;
+    foreach (explode('/', $target) as $part) if ($part === '' || $part === '.' || $part === '..') return null;
+    $lower = strtolower($target);
+    foreach (['.git/', '.env', 'config.php', 'config.local.php', 'connect.php', 'connect-sample.php', 'storage/', 'vendor/', 'composer.lock'] as $blocked) {
+        if (str_contains($lower, $blocked)) return null;
     }
-    return true;
+    if (in_array($target, ['.htaccess', 'install.php', 'unpack.php', 'db/tables.sql', 'favicon.ico', 'images/login-logo.png'], true)) return null;
+    foreach (['games/', 'files/', 'admin/tmp/', 'thumbs/'] as $prefix) if (str_starts_with($target, $prefix)) return null;
+    if (str_starts_with($target, 'content/') && !str_starts_with($target, 'content/themes/')) return null;
+    if (preg_match('~^images/site-logo\\.(?:jpg|jpeg|png|gif)$~i', $target)) return null;
+    return $target;
+}
+function safeRelative(string $path): bool { return deploymentPath($path) !== null; }
+function deploymentTreeFiles(array $tree): array {
+    if (!empty($tree['truncated'])) throw new RuntimeException('GitHub вернул неполное дерево файлов. Сравнение остановлено для безопасности.');
+    $files = [];
+    foreach (($tree['tree'] ?? []) as $node) {
+        if (($node['type'] ?? '') !== 'blob' || !isset($node['path'], $node['sha'])) continue;
+        $sourcePath = (string)$node['path'];
+        $targetPath = deploymentPath($sourcePath);
+        if ($targetPath === null) continue;
+        if (isset($files[$targetPath])) throw new RuntimeException('Несколько файлов репозитория соответствуют одному пути сайта: ' . $targetPath);
+        $files[$targetPath] = ['path'=>$sourcePath, 'sha'=>(string)$node['sha'], 'size'=>isset($node['size'])?(int)$node['size']:null];
+    }
+    return $files;
 }
 function logLine(string $storage, string $message): void {
     file_put_contents($storage . '/deploy.log', '[' . date('Y-m-d H:i:s') . '] ' . $message . PHP_EOL, FILE_APPEND | LOCK_EX);
@@ -240,43 +262,50 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             } elseif ($base === $headSha) {
                 $changes = []; $notice = 'Изменений относительно последней опубликованной версии нет.';
             } else {
-                $cmp = api($config, "/repos/$owner/$repo/compare/" . rawurlencode($base) . '...' . rawurlencode($headSha));
-                if (count($cmp['files'] ?? []) >= 300) throw new RuntimeException('GitHub вернул максимальные 300 файлов сравнения. Для безопасности публикация остановлена: разделите изменения на несколько коммитов и проверьте снова.');
+                // Compare deployment paths, not raw Git paths. This treats cms/ -> public_html/ as a
+                // repository-only move when the blob is unchanged and avoids GitHub's 300-file compare cap.
+                $baseTree = api($config, "/repos/$owner/$repo/git/trees/" . rawurlencode($base) . "?recursive=1");
+                $headTree = api($config, "/repos/$owner/$repo/git/trees/" . rawurlencode($headSha) . "?recursive=1");
+                $baseFiles = deploymentTreeFiles($baseTree);
+                $headFiles = deploymentTreeFiles($headTree);
+                $targetPaths = array_values(array_unique(array_merge(array_keys($baseFiles), array_keys($headFiles))));
                 $changes = [];
-                foreach (($cmp['files'] ?? []) as $f) {
-                    $path = (string)($f['filename'] ?? '');
-                    if (!safeRelative($path)) continue;
-                    $status = (string)($f['status'] ?? 'modified');
-                    $patch = (string)($f['patch'] ?? '');
-                    if ($patch === '' && in_array($status, ['added','modified','removed'], true)) {
-                        try {
-                            $oldText = $status === 'added' ? '' : diffContentAt($config, $owner, $repo, $path, $base);
-                            $newText = $status === 'removed' ? '' : diffContentAt($config, $owner, $repo, $path, $headSha);
-                            $patch = makeFallbackDiff($oldText, $newText);
-                        } catch (Throwable $diffError) {
-                            $patch = '';
-                        }
+                foreach ($targetPaths as $targetPath) {
+                    $oldNode = $baseFiles[$targetPath] ?? null;
+                    $newNode = $headFiles[$targetPath] ?? null;
+                    if ($oldNode !== null && $newNode !== null && hash_equals($oldNode['sha'], $newNode['sha'])) continue;
+                    $status = $oldNode === null ? 'added' : ($newNode === null ? 'removed' : 'modified');
+                    $path = $newNode['path'] ?? $oldNode['path'];
+                    $patch = '';
+                    try {
+                        $oldText = $oldNode === null ? '' : diffContentAt($config, $owner, $repo, $oldNode['path'], $base);
+                        $newText = $newNode === null ? '' : diffContentAt($config, $owner, $repo, $newNode['path'], $headSha);
+                        $patch = makeFallbackDiff($oldText, $newText);
+                    } catch (Throwable $diffError) { $patch = ''; }
+                    $additions = 0; $deletions = 0;
+                    foreach (explode("\n", $patch) as $line) {
+                        if (str_starts_with($line, '+') && !str_starts_with($line, '+++')) $additions++;
+                        elseif (str_starts_with($line, '-') && !str_starts_with($line, '---')) $deletions++;
                     }
-                    $changes[] = ['path'=>$path, 'status'=>$status, 'changes'=>(int)($f['changes'] ?? 0), 'additions'=>(int)($f['additions'] ?? 0), 'deletions'=>(int)($f['deletions'] ?? 0), 'sha'=>(string)($f['sha'] ?? ''), 'patch'=>substr($patch, 0, 30000)];
+                    $changes[] = ['path'=>$path, 'target_path'=>$targetPath, 'status'=>$status,
+                        'changes'=>$additions+$deletions, 'additions'=>$additions, 'deletions'=>$deletions,
+                        'sha'=>(string)($newNode['sha'] ?? ''), 'patch'=>substr($patch, 0, 30000)];
                 }
-                // One Git tree request supplies GitHub-side sizes for all changed paths.
-                $githubSizes = [];
-                try {
-                    $tree = api($config, "/repos/$owner/$repo/git/trees/" . rawurlencode($headSha) . "?recursive=1");
-                    if (empty($tree['truncated'])) foreach (($tree['tree'] ?? []) as $node) {
-                        if (($node['type'] ?? '') === 'blob' && isset($node['path'], $node['size'])) $githubSizes[(string)$node['path']] = (int)$node['size'];
-                    }
-                } catch (Throwable $sizeError) { logLine($storage, 'WARN GitHub file sizes unavailable: ' . $sizeError->getMessage()); }
+                if (!$changes) {
+                    stateSaveBranch($storage, $state, $branchName, $defaultBranch,
+                        ['deployed_commit'=>$headSha, 'deployed_at'=>date(DATE_ATOM), 'pending_commit'=>'', 'pending_paths'=>[]]);
+                    $notice = 'Изменений файлов сайта нет. Обновлена точка сравнения; файлы сайта не изменялись.';
+                }
                 $hostInfo = [];
                 if ($gatewayReady && $changes) {
-                    try { $hostInfo = gatewayInspect($config, array_column($changes, 'path')); }
+                    try { $hostInfo = gatewayInspect($config, array_column($changes, 'target_path')); }
                     catch (Throwable $inspectError) { logLine($storage, 'WARN host file inspection failed: ' . $inspectError->getMessage()); }
                 }
                 foreach ($changes as &$change) {
-                    $p = $change['path'];
-                    $change['github_bytes'] = $githubSizes[$p] ?? null;
-                    $change['host_exists'] = isset($hostInfo[$p]) ? !empty($hostInfo[$p]['exists']) : null;
-                    $change['host_bytes'] = isset($hostInfo[$p]) && !empty($hostInfo[$p]['exists']) ? (int)($hostInfo[$p]['size'] ?? 0) : null;
+                    $target = $change['target_path'];
+                    $change['github_bytes'] = $headFiles[$target]['size'] ?? null;
+                    $change['host_exists'] = isset($hostInfo[$target]) ? !empty($hostInfo[$target]['exists']) : null;
+                    $change['host_bytes'] = isset($hostInfo[$target]) && !empty($hostInfo[$target]['exists']) ? (int)($hostInfo[$target]['size'] ?? 0) : null;
                 }
                 unset($change);
                 $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
@@ -310,9 +339,11 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 $raw = base64_decode(str_replace(["\r","\n"], '', (string)$file['content']), true);
                 if ($raw === false) throw new RuntimeException('Не удалось декодировать файл: ' . $path);
                 if (strlen($raw) > (int)($config['max_file_bytes'] ?? 10485760)) throw new RuntimeException('Файл превышает установленный лимит: ' . $path);
-                $gatewayResult = gatewayDeploy($config, $path, $raw);
-                $done[] = $path; $results[] = ['path'=>$path, 'bytes'=>$gatewayResult['bytes'], 'backup'=>$gatewayResult['backup']];
-                logLine($storage, 'DEPLOY ' . $path . ' bytes=' . $gatewayResult['bytes'] . ' backup=' . ($gatewayResult['backup'] ? 'yes' : 'no') . ' commit=' . $target);
+                $targetPath = (string)($item['target_path'] ?? deploymentPath($path) ?? '');
+                if ($targetPath === '') throw new RuntimeException('Не удалось сопоставить путь репозитория с корнем сайта: ' . $path);
+                $gatewayResult = gatewayDeploy($config, $targetPath, $raw);
+                $done[] = $path; $results[] = ['path'=>$path, 'target_path'=>$targetPath, 'bytes'=>$gatewayResult['bytes'], 'backup'=>$gatewayResult['backup']];
+                logLine($storage, 'DEPLOY ' . $path . ' -> ' . $targetPath . ' bytes=' . $gatewayResult['bytes'] . ' backup=' . ($gatewayResult['backup'] ? 'yes' : 'no') . ' commit=' . $target);
             }
             $_SESSION['deploy_results'] = $results;
             $deployable = $deployableBefore;

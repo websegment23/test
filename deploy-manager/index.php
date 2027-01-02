@@ -161,6 +161,14 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
             $state = stateRead($storage);
             $branchState = stateForBranch($state, $branchName, $defaultBranch);
             $base = (string)($branchState['deployed_commit'] ?? '');
+            if ($base === '' && $branchName !== $defaultBranch) {
+                $defaultState = stateForBranch($state, $defaultBranch, $defaultBranch);
+                $base = (string)($defaultState['deployed_commit'] ?? '');
+                if ($base !== '') {
+                    $branchState = ['deployed_commit' => $base, 'initialized_at' => date(DATE_ATOM)];
+                    stateSaveBranch($storage, $state, $branchName, $branchState);
+                }
+            }
             if ($base === '') {
                 stateSaveBranch($storage, $state, $branchName, ['deployed_commit' => $headSha, 'initialized_at' => date(DATE_ATOM)]);
                 $changes = []; $notice = 'Начальная точка сохранена. Сейчас сайт не обновлялся; следующие коммиты появятся в списке.';

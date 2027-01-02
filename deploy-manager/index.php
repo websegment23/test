@@ -44,7 +44,7 @@ function diffContentAt(array $cfg, string $owner, string $repo, string $path, st
     $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
     $file = api($cfg, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($ref));
     if (($file['type'] ?? '') !== 'file' || ($file['encoding'] ?? '') !== 'base64' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул текстовое содержимое файла.');
-    $raw = base64_decode(str_replace(["\\r", "\\n"], '', (string)$file['content']), true);
+    $raw = base64_decode(str_replace(["\r", "\n"], '', (string)$file['content']), true);
     if ($raw === false || str_contains($raw, "\0")) throw new RuntimeException('Файл бинарный или его содержимое не удалось декодировать.');
     return $raw;
 }
@@ -59,8 +59,6 @@ function makeFallbackDiff(string $old, string $new): string {
     $suffix = 0;
     while ($suffix < count($a)-$prefix && $suffix < count($b)-$prefix && $a[count($a)-1-$suffix] === $b[count($b)-1-$suffix]) $suffix++;
     $start = max(0, $prefix - 3);
-    $aEnd = min(count($a), count($a)-$suffix+3);
-    $bEnd = min(count($b), count($b)-$suffix+3);
     $out = ['--- старая версия', '+++ новая версия', '@@ строки ' . ($prefix+1) . ' @@'];
     for ($i=$start; $i<$prefix; $i++) $out[] = ' ' . $a[$i];
     for ($i=$prefix; $i<count($a)-$suffix; $i++) $out[] = '-' . $a[$i];
@@ -68,7 +66,7 @@ function makeFallbackDiff(string $old, string $new): string {
     $tailStart = count($a)-$suffix;
     $tailEnd = min(count($a), $tailStart+3);
     for ($i=$tailStart; $i<$tailEnd && $suffix>0; $i++) $out[] = ' ' . $a[$i];
-    return implode("\\n", $out);
+    return implode("\n", $out);
 }
 function api(array $cfg, string $endpoint): array {
     if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');

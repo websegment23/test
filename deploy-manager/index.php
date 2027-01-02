@@ -164,7 +164,7 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
         $branch = rawurlencode($branchName);
         if (isset($_POST['choose_branch'])) {
             $requestedBranch = (string)($_POST['branch'] ?? '');
-            if ($requestedBranch === '' || strlen($requestedBranch) > 255 || preg_match('/[\\x00-\\x20~^:?*\\\\\[]/', $requestedBranch)) throw new RuntimeException('Укажите корректное название ветки GitHub.');
+            if ($requestedBranch === '' || strlen($requestedBranch) > 255 || str_contains($requestedBranch, "\0") || preg_match('/[\\r\\n\\t ]/', $requestedBranch)) throw new RuntimeException('Укажите корректное название ветки GitHub.');
             $verifiedBranch = api($config, "/repos/$owner/$repo/branches/" . rawurlencode($requestedBranch));
             if ((string)($verifiedBranch['name'] ?? '') !== $requestedBranch) throw new RuntimeException('Ветка с таким названием не найдена в GitHub.');
             if (!in_array($requestedBranch, $branches, true)) $branches[] = $requestedBranch;

@@ -22,13 +22,15 @@ function currentTheme() {
 
 function applyTheme() {
     var theme = currentTheme();
-    var wall = THREE.ImageUtils.loadTexture(theme.wall ? paint(theme.wall) : TEXTURES.brick);
-    var floor = THREE.ImageUtils.loadTexture(theme.floor ? paint(theme.floor) : TEXTURES.concrete);
+    var dir = theme.id == 'brick' ? 'castle' : theme.id;
+    var own = found[dir + '/wall'];
+    var wall = THREE.ImageUtils.loadTexture(own || (theme.wall ? paint(theme.wall) : TEXTURES.brick));
+    var floor = THREE.ImageUtils.loadTexture(found[dir + '/floor'] || (theme.floor ? paint(theme.floor) : TEXTURES.concrete));
     floor.wrapS = floor.wrapT = THREE.RepeatWrapping;
     floor.repeat.set(mazeDimension * 5, mazeDimension * 5);
     mazeMesh.material.map = wall;
     planeMesh.material.map = floor;
-    if (theme.wall) mazeMesh.material.color.setHex(0xffffff);
+    if (theme.wall || theme.id != 'brick') mazeMesh.material.color.setHex(0xffffff);
     mazeMesh.material.needsUpdate = planeMesh.material.needsUpdate = true;
 }
 

@@ -22,7 +22,7 @@ function currentBall() {
 }
 
 function applyBall() {
-    ballMesh.material.map = THREE.ImageUtils.loadTexture(ballTexture(currentBall()));
+    ballMesh.material.map = THREE.ImageUtils.loadTexture(found['balls/' + currentBall().id] || ballTexture(currentBall()));
     ballMesh.material.needsUpdate = true;
 }
 

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Свои текстуры</title>
+<body style="font-family: sans-serif; padding: 20px">
+<p>1. Выберите папку <b>assets/textures</b>.<br>2. Скачается файл <b>custom.js</b>.<br>3. Положите его в <b>js/data</b> с заменой.</p>
+<input type="file" id="pick" webkitdirectory>
+<p id="out"></p>
+<script>
+document.getElementById('pick').onchange = function () {
+    var files = Array.prototype.filter.call(this.files, function (f) { return /\.(png|jpe?g)$/i.test(f.name); });
+    var data = {};
+    Promise.all(files.map(function (f) {
+        var key = f.webkitRelativePath.split('/').slice(-2).join('/').replace(/\.\w+$/, '').toLowerCase();
+        return createImageBitmap(f).then(function (img) {
+            var c = document.createElement('canvas');
+            c.width = c.height = 512;
+            c.getContext('2d').drawImage(img, 0, 0, 512, 512);
+            data[key] = c.toDataURL();
+        });
+    })).then(function () {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob(['var CUSTOM_DATA = ' + JSON.stringify(data) + ';\n']));
+        a.download = 'custom.js';
+        a.click();
+        document.getElementById('out').textContent = 'Готово, картинок: ' + files.length;
+    });
+};
+</script>

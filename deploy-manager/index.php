@@ -27,7 +27,7 @@ if (!is_file($storageDenyFile) && file_put_contents($storageDenyFile, "Require a
 
 function h(string $s): string { return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 function diffHtml(string $patch): string {
-    if ($patch === '') return '<span class="muted">GitHub не предоставил текстовый diff для этого файла (возможно, бинарный файл или слишком большой diff).</span>';
+    if ($patch === '') return '<span class="muted">Не удалось получить текстовое содержимое для сравнения. Возможно, это бинарный файл или файл превышает лимит GitHub Contents API (1 MiB).</span>';
     $patch = substr($patch, 0, 30000);
     $lines = explode("\n", $patch);
     $truncated = count($lines) > 600;
@@ -39,6 +39,34 @@ function diffHtml(string $patch): string {
     }
     if ($truncated || strlen($patch) >= 30000) $html .= '<span class="muted">… показана только часть diff для ограничения размера.</span>';
     return $html;
+}
+function diffContentAt(array $cfg, string $owner, string $repo, string $path, string $ref): string {
+    $encodedPath = implode('/', array_map('rawurlencode', explode('/', $path)));
+    $file = api($cfg, "/repos/$owner/$repo/contents/$encodedPath?ref=" . rawurlencode($ref));
+    if (($file['type'] ?? '') !== 'file' || ($file['encoding'] ?? '') !== 'base64' || !isset($file['content'])) throw new RuntimeException('GitHub не вернул текстовое содержимое файла.');
+    $raw = base64_decode(str_replace(["\\r", "\\n"], '', (string)$file['content']), true);
+    if ($raw === false || str_contains($raw, "\\0")) throw new RuntimeException('Файл бинарный или его содержимое не удалось декодировать.');
+    return $raw;
+}
+function makeFallbackDiff(string $old, string $new): string {
+    if ($old === $new) return '';
+    if (strlen($old) > 1048576 || strlen($new) > 1048576 || str_contains($old, "\\0") || str_contains($new, "\\0")) return '';
+    $a = preg_split('/\\r?\\n/', $old) ?: [];
+    $b = preg_split('/\\r?\\n/', $new) ?: [];
+    if (count($a) > 5000 || count($b) > 5000) return '';
+    $prefix = 0;
+    while ($prefix < count($a) && $prefix < count($b) && $a[$prefix] === $b[$prefix]) $prefix++;
+    $suffix = 0;
+    while ($suffix < count($a)-$prefix && $suffix < count($b)-$prefix && $a[count($a)-1-$suffix] === $b[count($b)-1-$suffix]) $suffix++;
+    $start = max(0, $prefix - 3);
+    $aEnd = min(count($a), count($a)-$suffix+3);
+    $bEnd = min(count($b), count($b)-$suffix+3);
+    $out = ['--- старая версия', '+++ новая версия', '@@ строки ' . ($prefix+1) . ' @@'];
+    for ($i=$start; $i<$prefix; $i++) $out[] = ' ' . $a[$i];
+    for ($i=$prefix; $i<count($a)-$suffix; $i++) $out[] = '-' . $a[$i];
+    for ($i=$prefix; $i<count($b)-$suffix; $i++) $out[] = '+' . $b[$i];
+    for ($i=count($a)-$suffix; $i<count($a) && $suffix>0 && $i<count($aEnd ? $a : []); $i++) $out[] = ' ' . $a[$i];
+    return implode("\\n", $out);
 }
 function api(array $cfg, string $endpoint): array {
     if (!function_exists('curl_init')) throw new RuntimeException('На хостинге не включено PHP cURL.');
@@ -201,7 +229,18 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 foreach (($cmp['files'] ?? []) as $f) {
                     $path = (string)($f['filename'] ?? '');
                     if (!safeRelative($path)) continue;
-                    $changes[] = ['path'=>$path, 'status'=>(string)($f['status'] ?? 'modified'), 'changes'=>(int)($f['changes'] ?? 0), 'additions'=>(int)($f['additions'] ?? 0), 'deletions'=>(int)($f['deletions'] ?? 0), 'sha'=>(string)($f['sha'] ?? ''), 'patch'=>substr((string)($f['patch'] ?? ''), 0, 30000)];
+                    $status = (string)($f['status'] ?? 'modified');
+                    $patch = (string)($f['patch'] ?? '');
+                    if ($patch === '' && in_array($status, ['added','modified','removed'], true)) {
+                        try {
+                            $oldText = $status === 'added' ? '' : diffContentAt($config, $owner, $repo, $path, $base);
+                            $newText = $status === 'removed' ? '' : diffContentAt($config, $owner, $repo, $path, $headSha);
+                            $patch = makeFallbackDiff($oldText, $newText);
+                        } catch (Throwable $diffError) {
+                            $patch = '';
+                        }
+                    }
+                    $changes[] = ['path'=>$path, 'status'=>$status, 'changes'=>(int)($f['changes'] ?? 0), 'additions'=>(int)($f['additions'] ?? 0), 'deletions'=>(int)($f['deletions'] ?? 0), 'sha'=>(string)($f['sha'] ?? ''), 'patch'=>substr($patch, 0, 30000)];
                 }
                 $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
                 $notice = 'Найдено изменений в ветке ' . $branchName . ': ' . count($changes) . '. Выберите файлы для публикации.';

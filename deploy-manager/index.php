@@ -309,7 +309,8 @@ if ($logged && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['login']) 
                 }
                 unset($change);
                 $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
-                $notice = 'Найдено изменений в ветке ' . $branchName . ': ' . count($changes) . '. Выберите файлы для публикации.';
+                if ($changes) $notice = 'Найдено изменений файлов сайта в ветке ' . $branchName . ': ' . count($changes) . '. Выберите файлы для публикации.';
+                elseif ($notice === '') $notice = 'Изменений файлов сайта нет. Файлы сайта не изменялись.';
             }
             $_SESSION['changes'] = $changes; $_SESSION['head_sha'] = $headSha; $_SESSION['changes_branch'] = $branchName;
         }
